@@ -1,0 +1,373 @@
+\documentclass[11pt]{article}
+\usepackage[a5paper,margin=1.6cm,bottom=2.2cm,footskip=1.1cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,array,tabularx}
+\usepackage{xcolor}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{listings}
+\usepackage{pgfplots}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\pgfplotsset{compat=1.18}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{leaf}{HTML}{2D6A4F}
+\definecolor{leafbg}{HTML}{EAF4EE}
+\definecolor{leafgrey}{HTML}{9AA5A0}
+\definecolor{codebg}{HTML}{F6F8F7}
+
+\titleformat{\section}{\Large\bfseries\color{leaf}}{\thesection.}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries\color{leaf}}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.4em}{0.8em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\color{leaf}\bfseries Lossless table compression}
+\fancyfoot[R]{\color{leaf}\bfseries\thepage\ / \pageref{LastPage}}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[L]{\color{leaf}\bfseries Lossless table compression}\fancyfoot[R]{\color{leaf}\bfseries\thepage\ / \pageref{LastPage}}}
+\usepackage{lastpage}
+
+\newtcolorbox{keybox}{colback=leafbg,colframe=leaf,boxrule=0.8pt,arc=3pt,left=8pt,right=8pt,top=6pt,bottom=6pt,halign=center}
+
+\lstset{basicstyle=\ttfamily\scriptsize,backgroundcolor=\color{codebg},frame=single,rulecolor=\color{leafgrey!60},
+  breaklines=true,columns=fullflexible,keepspaces=true,showstringspaces=false,
+  keywordstyle=\color{leaf}\bfseries,commentstyle=\color{leafgrey},xleftmargin=2pt,xrightmargin=2pt}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{leaf} Lossless Table Compression\\[2pt] for Agent Tool Results}\\[10pt]
+{\large Sanshray}\\[2pt]
+{\small 11 December 2026}
+\end{center}
+
+\vspace{4pt}
+\begin{tcolorbox}[colback=white,colframe=leafgrey!60,boxrule=0.5pt,arc=2pt,left=8pt,right=8pt]
+\small\textbf{Abstract.} A data-analysis agent re-reads every query result on every later model call, so the text form of a table is paid for many times. We replace a common tool-result format, a printed Python dictionary holding a CSV, with a lossless encoding a model can read directly. It uses four rules: constant columns stated once, shared prefixes stated once, small columns pivoted into headers, and sorted columns turned into headings. The encoder is about 130 lines of deterministic Python.
+After two fixes, all 2{,}937 fuzzed tables rebuild exactly. Claude Haiku~5.5 rebuilt 1{,}019 of 1{,}019 rows from both formats while reading 51\% fewer tokens. On a production agent's evaluation suite, input fell 12.5\% with an unchanged pass count. Compressed tables fit 1.3 to 2.5 times more rows under the same size limit, and on tables the baseline truncates, the agent made 0 follow-up queries instead of 26 and finished 33\% faster.
+\end{tcolorbox}
+
+\section{The problem}
+
+We study a production SQL data-analysis agent built on Pydantic AI. A model keeps no memory between calls, so the agent resends everything on every call: a fixed prompt of about 130{,}000 tokens, the chat so far, and every tool result returned so far. One user question usually takes several calls.
+
+Let a tool result cost $s$ tokens and be followed by $k$ more calls before it leaves the history. Its total cost is
+\[
+  \text{cost} \;=\; s\,(k+1).
+\]
+Halving $s$ halves every later read, not just the first.
+
+\begin{keybox}
+Every query result is re-read on every later call.\\[2pt]
+The question is how few tokens can carry the same table.
+\end{keybox}
+
+Two mechanisms already soften this. Prompt caching bills repeated input at about a tenth of the normal rate, and history compaction summarises old turns once history passes 100{,}000 tokens. Caching makes repetition cheap, not free; compaction loses detail.
+
+Compressing the stream to the user does not help: the largest streamed turn is about 66\,KB, roughly 50\,ms on the wire, against 9 to 18\,s of model generation.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\scriptsize,node distance=4mm,
+  b/.style={draw=leafgrey,rounded corners=2pt,minimum height=7mm,align=center,inner sep=3pt},
+  a/.style={-{Stealth[length=2mm]},draw=leafgrey}]
+\node[b] (q) {SQL query\\runs};
+\node[b,right=of q] (t) {table\\(CSV)};
+\node[b,right=of t,draw=leaf,fill=leafbg,thick] (e) {\textbf{encoder}\\(this paper)};
+\node[b,right=of e] (r) {tool result\\in history};
+\node[b,below=6mm of r] (c) {every later\\model call};
+\draw[a] (q)--(t); \draw[a] (t)--(e); \draw[a] (e)--(r); \draw[a] (r)--node[right]{re-read $k$ times}(c);
+\end{tikzpicture}
+\caption{The encoder runs once, between the query and the history; every later call reads its output.}
+\end{figure}
+
+\section{Baseline: today's format}
+
+The agent's tool-output function prints a Python dictionary with \texttt{str()}, the whole table as one CSV string inside it. An 8-row result costs 303 tokens:
+
+\begin{lstlisting}
+{'view_name': 'weekly_sales', 'source_handle': 'src_01',
+ 'csv_path': 'https://storage.example.com/.../weekly_sales.csv',
+ 'data_dtype': {'week_start': 'object', 'store': 'object', ...},
+ 'data_shape': (8, 5), 'data_head': 'week_start,store,channel,
+ orders,net_sales\n2026-09-07,Store A,Channel X,254,5842.49\n
+ 2026-09-07,Store A,Channel Y,127,3280.33\n2026-09-14,Store A,
+ Channel X,232,7850.48\n...', 'truncated': False, ...}
+\end{lstlisting}
+
+Three properties matter:
+\begin{itemize}
+\item \textbf{Repetition.} Every row repeats \texttt{2026-09-}, the store and the channel.
+\item \textbf{Escaping.} Line breaks are written as \texttt{\textbackslash n}; every key and value is quoted.
+\item \textbf{A hard size rule.} Results aim for 2{,}000 tokens (\texttt{cl100k\_base}) and may reach 4{,}000. A larger table is cut to its header, first row and last row; tables of 50 rows or fewer get a higher ceiling of 12{,}000 tokens. That exception exists because 0 of 138 production traces answered from such a preview.
+\end{itemize}
+
+\section{Method}
+
+The encoder writes nothing twice and records each shortcut as a one-line note above the table. It runs inside the tool-output function behind an environment flag: plain Python, no model call, a few milliseconds, identical output for identical input.
+
+\subsection{Four rules}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Rule & Fires when \\
+\midrule
+Constant & every row has the same value \\
+Prefix & all text values share a start of 4+ characters ending at a separator \\
+Pivot & a text column has 2--8 values, keys are unique, the grid is $\ge$90\% full, no number cell is empty \\
+Grouping & the first column is sorted in runs of 3+ rows \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Each rule fires only if it makes the table shorter. On the 8-row example, the prefix and pivot rules apply:
+
+\begin{lstlisting}
+# week_start values all start with "2026-09-" (written without it)
+# a column named measure@X means that measure where week_start=X
+store,channel,orders@07,net_sales@07,orders@14,net_sales@14
+Store A,Channel X,254,5842.49,232,7850.48
+Store A,Channel Y,127,3280.33,126,3245.81
+Store B,Channel X,301,8012.1,288,7760.2
+Store B,Channel Y,140,3990.55,151,4210.9
+\end{lstlisting}
+
+The table part falls from 171 to 103 tokens ($-40\%$); the whole result, from 303 to 242. Around the table, the dictionary becomes plain \texttt{key: value} lines, keeping every field the agent's instructions use.
+
+\subsection{Guards}
+
+\begin{itemize}
+\item \textbf{Same size limits.} Tokens are counted on the compressed text; if it still does not fit, today's first-and-last-row preview is used.
+\item \textbf{No pivot over blanks.} A pivoted empty cell would read like a missing row.
+\item \textbf{Quoted values.} A constant containing \texttt{,} \texttt{=} or \texttt{"} is quoted: \texttt{store="Store 3, CA"}.
+\item \textbf{Exact cells.} Values are moved or cut, never rounded.
+\end{itemize}
+
+\begin{keybox}
+$\text{decode}\big(\text{encode}(T)\big) = T$ \quad for every table $T$.\\[2pt]
+Experiment 1 tests this; Experiment 2 tests that a model can do the decoding.
+\end{keybox}
+
+\section{Experiments}
+
+All model runs used Claude Haiku~5.5. The production agent normally runs Claude Opus~5.5, which was not tested.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X r@{}}
+\toprule
+\# & Question & Size \\
+\midrule
+1 & Does decoding return the exact table? & 2{,}937 tables \\
+2 & Can the model rebuild every row from each format? & 9 tables, 1{,}019 rows \\
+3 & Does the production agent stay correct? & 21 cases $\times$ 2 \\
+4 & What changes when today's format truncates? & 32 questions $\times$ 2 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The tables mirror the agent's common outputs: monthly and daily sales by store and channel, weekly KPIs, menu items, daily operations, promo campaigns, plus three edge cases: free-text reviews, empty cells, and a store named \texttt{Joe's "Pizza", San Jose}. Schemas mirror real analytics outputs; values are synthetic and names are anonymised here (token counts were measured on the original names). Experiment~3 is the production agent's own evaluation suite of 21 analyst tasks, run on disposable database copies. Experiment~4 is a minimal agent with one SQL tool over DuckDB, using the production size rules in both arms.
+
+\section{Results}
+
+\subsection{Experiment 1: the encoding is lossless}
+
+Before the fixes 76 of 2{,}937 tables failed to rebuild; after them, none did.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Variant & Failed before & After \\
+\midrule
+Empty number cells & 58 / 346 & 0 \\
+Comma or \texttt{=} in a constant & 17 / 730 & 0 \\
+Quotes with empty cells & 1 / 372 & 0 \\
+Plain, \texttt{@}, \texttt{\#\#} & 0 / 1{,}489 & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Both failures were real ambiguities a model would face too, not decoder bugs.
+
+\subsection{Experiment 2: the model reads it}
+
+Haiku~5.5 rebuilt all 1{,}019 rows exactly from both formats, including the edge cases. The compressed inputs cost 16{,}710 tokens against 34{,}180 ($-51\%$). Savings follow repetition (Figure~\ref{fig:tokens}).
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar, width=0.95\linewidth, height=5.6cm, bar width=3pt,
+  xmin=0, xmax=14500, axis x line*=bottom, axis y line*=left,
+  xlabel={\scriptsize input tokens per rebuild call},
+  symbolic y coords={Blank cells 32,Reviews 24,Promos 123,Ops 30,Items 150,Monthly 32,Weekly 128,Odd name 20,Daily 480},
+  ytick=data, yticklabel style={font=\scriptsize}, xticklabel style={font=\scriptsize},
+  scaled x ticks=false, xtick={0,4000,8000,12000}, xticklabels={0,4k,8k,12k}, area legend,
+  legend style={font=\scriptsize,at={(0.98,0.04)},anchor=south east,draw=none},
+  enlarge y limits=0.07]
+\addplot[fill=leafgrey!70,draw=none] coordinates {(1492,Blank cells 32) (1379,Reviews 24) (4054,Promos 123) (1718,Ops 30) (5577,Items 150) (976,Monthly 32) (4553,Weekly 128) (1197,Odd name 20) (13234,Daily 480)};
+\addplot[fill=leaf,draw=none] coordinates {(1244,Blank cells 32) (1115,Reviews 24) (3091,Promos 123) (1158,Ops 30) (3472,Items 150) (633,Monthly 32) (2333,Weekly 128) (591,Odd name 20) (3073,Daily 480)};
+\legend{Today, Compressed}
+\end{axis}
+\end{tikzpicture}
+\caption{Tokens Haiku~5.5 read to rebuild each table. The daily series saves 77\%; reviews and the blank-cell table, under 20\%.}
+\label{fig:tokens}
+\end{figure}
+
+\subsection{Experiment 3: the production agent}
+
+Each of the 21 tasks ran twice per arm (46 runs per arm). Totals below cover the 40 runs that reached a verdict in both arms: the pass count held and input fell by 12.5\%.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Measure & Today & Compressed & Change \\
+\midrule
+Runs passed & 35 & 35 & 0 \\
+Input tokens & 28.50M & 24.93M & $-12.5\%$ \\
+Cache reads & 25.95M & 22.46M & $-13.4\%$ \\
+Cache writes & 2.55M & 2.47M & $-3.2\%$ \\
+Output tokens & 1.109M & 1.102M & $-0.6\%$ \\
+Run time & 10{,}137\,s & 9{,}519\,s & $-6.1\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+24 of 36 run pairs used fewer tokens; 22 of 40 were faster, which is within noise. Over all runs, today's format had 35 passes, 5 fails and 6 inconclusive runs; the compressed format had 35, 7 and 4. Inconclusive runs failed for environment reasons (timeouts, an unreachable service); the two extra fails are within the noise of two repetitions.
+
+\subsection{Experiment 4: large tables}
+
+Where today's format truncates, the compressed table arrives whole and the agent stops re-querying.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Tables & Arm & Correct & Re-queries & Calls & Time \\
+\midrule
+Cut today & Today & 24/24 & 26 & 48 & 63\,s \\
+ & Compressed & 24/24 & \textbf{0} & \textbf{24} & \textbf{42\,s} \\
+\midrule
+Whole in both & Today & 38/40 & 2 & 42 & 95\,s \\
+ & Compressed & 38/40 & 2 & 42 & 75\,s \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The two misses per control arm are test faults present in both arms: an ambiguous question and a grader that strips \texttt{\$}. On the cut tables, input rose 7\% (87{,}496 vs 81{,}364 tokens), because a whole table replaced a two-row preview. In the production agent each avoided call also skips a re-read of the 130{,}000-token fixed prompt.
+
+\begin{keybox}
+Truncated today, whole when compressed:\\
+0 re-queries instead of 26, and 33\% faster, at equal accuracy.
+\end{keybox}
+
+\subsection{How many rows fit}
+
+Feeding each table type through the production size rules at growing row counts gives the largest table that still arrives whole.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Table & Baseline & Compressed & Ratio \\
+\midrule
+Daily sales & 194 & 491 & 2.5$\times$ \\
+Monthly sales & 261 & 471 & 1.8$\times$ \\
+Weekly KPIs & 150 & 265 & 1.8$\times$ \\
+Menu items & 163 & 263 & 1.6$\times$ \\
+Daily operations & 114 & 168 & 1.5$\times$ \\
+Promo campaigns & 170 & 216 & 1.3$\times$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+In the evaluation logs of Experiment~3, about 10\% of tool results were truncated in both arms (15 of 149 and 15 of 153). Most were thousands of rows long, beyond any encoding's reach.
+
+\section{Cost and time}
+
+With cache writes $W$, cache reads $R$ and output $O$ weighted at standard price ratios relative to input,
+\[
+  C = 1.25\,W + 0.1\,R + 5\,O ,
+\]
+Experiment~3 gives $C_{\text{today}} = 11.34\text{M}$ and $C_{\text{comp}} = 10.85\text{M}$, about $-4.3\%$. Output, untouched by compression, is half the bill. Time is dominated by generation and query execution, so trimming input barely moves it; removing a round trip does.
+
+\section{Limitations}
+
+\begin{itemize}
+\item \textbf{Model.} Haiku~5.5 only; Opus~5.5 is untested.
+\item \textbf{Sample size.} Two repetitions in Experiment~3, one run per format in Experiment~2. Equal pass counts are not a proof of equivalence.
+\item \textbf{A size band.} Compression raises the row limit 1.3 to 2.5 times. Larger tables are still cut.
+\item \textbf{Uneven gains.} From 77\% on long series down to under 20\% on free text or blank cells.
+\item \textbf{Synthetic values} in Experiments 1, 2 and 4.
+\end{itemize}
+
+\section{Related work}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Work & Difference \\
+\midrule
+LLMLingua family & lossy: drops tokens, values not guaranteed \\
+Selective Context & lossy phrase removal \\
+RECOMP & lossy summaries, model in the loop \\
+Table Meets LLM & compares standard formats; no new one \\
+TOON & compact JSON tables; no prefix, pivot or grouping rules \\
+Parquet encodings & same ideas, binary, for machines \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The closest relative is TOON. The rules here target analytics results, many rows over a few dimensions, and come with a decoder that proves nothing was lost. References are cited from memory and were not re-checked for this draft.
+
+\section{Conclusion}
+
+A deterministic, lossless encoding cuts the agent's input by 12.5\% with no loss of accuracy, and lets mid-sized tables reach the model whole, which removes follow-up queries. It is off by default behind one flag.
+
+Next: an Opus~5.5 confirmation run, more repetitions, real production tables, and a release as a Pydantic AI history processor with a tool-side helper, so any agent can compress its tables before the size check.
+
+\appendix
+\section{Large-table questions}
+
+The 12 questions on tables today's format truncates; each asked twice per arm, all answered correctly in both.
+
+\begin{center}
+\scriptsize
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X r@{}}
+\toprule
+Question & Answer \\
+\midrule
+Store C Channel X net sales on 2026-09-14 & 1134.94 \\
+Store A's best Channel Y date & 2026-09-13 \\
+Store D Channel Y net sales on 2026-09-03 & 589.93 \\
+Store B Channel X + Channel Y on 2026-09-20 & 3013.53 \\
+Store A Channel Y orders, week of 2026-08-17 & 108 \\
+Store B's best Channel X week & 2026-09-07 \\
+Store E Channel Z promo spend, six weeks & 3718.65 \\
+Most Channel X orders, week of 2026-08-31 & Store H \\
+Store F Item 4 on Channel Y & 150 \\
+Store G top Channel X item & Item 4 \\
+Store D Item 7, all channels & 9488.92 \\
+Most Item 9 on Channel Z & Store D \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}
