@@ -2,6 +2,8 @@
 
 Lossless, model-readable compression for tables in LLM agent tool results.
 
+**📄 Paper:** [Lossless Table Compression for Agent Tool Results (PDF, 9 pages)](paper/paper.pdf)
+
 An agent re-sends every tool result on every later model call, so a 2,000-token table read across 5 calls costs 10,000 tokens. `table-compress` rewrites tables so nothing is written twice, with a one-line note for each shortcut. The model reads the result directly; no decoding step, no model in the loop, and every cell comes back exactly.
 
 **Results on a production SQL data-analysis agent** ([paper](paper/paper.pdf)):
