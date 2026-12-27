@@ -1,12 +1,14 @@
 # table-compress
 
-Lossless, model-readable compression for tables in LLM agent tool results.
+**Fit more SQL results into your agent’s context window.**
 
-**📄 Paper:** [Lossless Table Compression for Agent Tool Results (PDF, 9 pages)](paper/paper.pdf)
+`table-compress` turns CSV or a list of Python dictionaries into compact text an LLM can read directly. It writes repeated values once and explains the shortcuts inline. No extra model call or decoder is needed.
 
-An agent re-sends every tool result on every later model call, so a 2,000-token table read across 5 calls costs 10,000 tokens. `table-compress` rewrites tables so nothing is written twice, with a one-line note for each shortcut. The model reads the result directly; no decoding step, no model in the loop, and every cell comes back exactly.
+If your agent sends the same 2,000-token table in five requests, that table accounts for 10,000 input tokens across those requests. Compress it once, before it enters the conversation history, and you save tokens on every replay.
 
-**Results on a production SQL data-analysis agent** ([paper](paper/paper.pdf)):
+## Benchmark results
+
+In our [SQL agent evaluation](paper/paper.pdf), **total input tokens fell 12.5%** (28.50M to 24.93M). Both versions passed 35 of the 40 runs with paired verdicts.
 
 | | Result |
 |---|---|
